@@ -1,20 +1,8 @@
-import java.util.Properties
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
-
-val localProperties = Properties().apply {
-    val file = rootProject.file("local.properties")
-    if (file.exists()) {
-        file.inputStream().use(::load)
-    }
-}
-val geminiApiKey = localProperties.getProperty("GEMINI_API_KEY", "")
-    .replace("\\", "\\\\")
-    .replace("\"", "\\\"")
 
 android {
     namespace = "com.ejemplo.app"
@@ -24,9 +12,8 @@ android {
         applicationId = "com.ejemplo.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
-        buildConfigField("String", "GEMINI_API_KEY", "\"$geminiApiKey\"")
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     compileOptions {
@@ -35,7 +22,6 @@ android {
     }
 
     buildFeatures {
-        buildConfig = true
         compose = true
     }
 }

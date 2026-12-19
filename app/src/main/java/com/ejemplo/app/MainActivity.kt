@@ -1,12 +1,16 @@
 package com.ejemplo.app
 
+import android.app.Application
 import android.content.ContentResolver
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.util.Base64
 import android.widget.Toast
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -42,6 +46,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -57,9 +62,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
@@ -69,8 +77,13 @@ import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.KeyStore
 import java.util.Date
 import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
@@ -99,7 +112,83 @@ data class HistoryItem(
     val image: Bitmap? = null
 )
 
-class GeneratorViewModel : ViewModel() {
+private class GeminiApiKeyStore(context: Context) {
+    private val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+    private val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
+
+    fun read(): String? {
+        val encrypted = preferences.getString(ENCRYPTED_KEY, null) ?: return null
+        val iv = preferences.getString(IV_KEY, null)
+            ?: throw IllegalStateException("No se pudo leer la clave guardada.")
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            getOrCreateSecretKey(),
+            GCMParameterSpec(GCM_TAG_LENGTH_BITS, Base64.decode(iv, Base64.NO_WRAP))
+        )
+        return String(
+            cipher.doFinal(Base64.decode(encrypted, Base64.NO_WRAP)),
+            Charsets.UTF_8
+        )
+    }
+
+    fun write(apiKey: String) {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+        val encrypted = Base64.encodeToString(cipher.doFinal(apiKey.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP)
+        val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+        val saved = preferences.edit()
+            .putString(ENCRYPTED_KEY, encrypted)
+            .putString(IV_KEY, iv)
+            .commit()
+        if (!saved) {
+            throw IllegalStateException("No se pudo guardar la clave en el dispositivo.")
+        }
+    }
+
+    fun clear() {
+        if (!preferences.edit().clear().commit()) {
+            throw IllegalStateException("No se pudo borrar la clave guardada.")
+        }
+        if (keyStore.containsAlias(KEY_ALIAS)) {
+            keyStore.deleteEntry(KEY_ALIAS)
+        }
+    }
+
+    private fun getOrCreateSecretKey(): SecretKey {
+        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEY_STORE)
+        keyGenerator.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setRandomizedEncryptionRequired(true)
+                .build()
+        )
+        return keyGenerator.generateKey()
+    }
+
+    companion object {
+        private const val ANDROID_KEY_STORE = "AndroidKeyStore"
+        private const val KEY_ALIAS = "nose_gemini_api_key"
+        private const val PREFERENCES_NAME = "secure_api_settings"
+        private const val ENCRYPTED_KEY = "gemini_api_key"
+        private const val IV_KEY = "gemini_api_key_iv"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_TAG_LENGTH_BITS = 128
+    }
+}
+
+class GeneratorViewModel(application: Application) : AndroidViewModel(application) {
+    private val apiKeyStore by lazy { GeminiApiKeyStore(application) }
+
+    var apiKey by mutableStateOf("")
+        private set
+    var isApiKeySaved by mutableStateOf(false)
+        private set
     var prompt by mutableStateOf("")
         private set
     var settings by mutableStateOf(GenerationSettings())
@@ -116,6 +205,47 @@ class GeneratorViewModel : ViewModel() {
         private set
 
     val history = mutableStateListOf<HistoryItem>()
+
+    init {
+        try {
+            apiKey = apiKeyStore.read().orEmpty()
+            isApiKeySaved = apiKey.isNotBlank()
+        } catch (exception: Exception) {
+            message = exception.message ?: "No se pudo leer la clave guardada."
+        }
+    }
+
+    fun updateApiKey(value: String) {
+        apiKey = value.take(MAX_API_KEY_LENGTH)
+        isApiKeySaved = false
+    }
+
+    fun saveApiKey() {
+        val key = apiKey.trim()
+        if (key.isBlank()) {
+            message = "Pega una clave API de Gemini antes de guardarla."
+            return
+        }
+        try {
+            apiKeyStore.write(key)
+            apiKey = key
+            isApiKeySaved = true
+            message = "Clave de Gemini guardada de forma cifrada en este dispositivo."
+        } catch (exception: Exception) {
+            message = exception.message ?: "No se pudo guardar la clave de Gemini."
+        }
+    }
+
+    fun clearApiKey() {
+        try {
+            apiKeyStore.clear()
+            apiKey = ""
+            isApiKeySaved = false
+            message = "Clave de Gemini eliminada."
+        } catch (exception: Exception) {
+            message = exception.message ?: "No se pudo borrar la clave guardada."
+        }
+    }
 
     fun updatePrompt(value: String) {
         prompt = value.take(MAX_PROMPT_LENGTH)
@@ -156,13 +286,13 @@ class GeneratorViewModel : ViewModel() {
     }
 
     fun generate() {
-        if (prompt.isBlank() || isGenerating || isLoadingImage) return
+        if (prompt.isBlank() || apiKey.isBlank() || !isApiKeySaved || isGenerating || isLoadingImage) return
 
         viewModelScope.launch {
             isGenerating = true
             message = null
             try {
-                val bitmap = generateImage(prompt, settings, inputImage)
+                val bitmap = generateImage(prompt, settings, inputImage, apiKey.trim())
                 val now = System.currentTimeMillis()
                 val item = HistoryItem(now, prompt, settings, now, bitmap)
                 result = item
@@ -178,12 +308,12 @@ class GeneratorViewModel : ViewModel() {
     private suspend fun generateImage(
         promptText: String,
         generationSettings: GenerationSettings,
-        sourceImage: Bitmap?
+        sourceImage: Bitmap?,
+        apiKey: String
     ): Bitmap = withContext(Dispatchers.IO) {
-        val apiKey = BuildConfig.GEMINI_API_KEY
         if (apiKey.isBlank()) {
             throw IllegalStateException(
-                "Falta GEMINI_API_KEY. Agrégala como BuildConfig antes de ejecutar la app."
+                "Agrega y guarda tu clave API de Gemini antes de generar imágenes."
             )
         }
 
@@ -329,6 +459,7 @@ class GeneratorViewModel : ViewModel() {
 
     companion object {
         const val MAX_PROMPT_LENGTH = 500
+        const val MAX_API_KEY_LENGTH = 256
         const val MAX_INPUT_IMAGE_DIMENSION = 1536
         const val GEMINI_IMAGES_ENDPOINT =
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
@@ -423,6 +554,47 @@ private fun CreateScreen(vm: GeneratorViewModel) {
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
+        Text("Clave API de Gemini", style = MaterialTheme.typography.titleSmall)
+        OutlinedTextField(
+            value = vm.apiKey,
+            onValueChange = vm::updateApiKey,
+            label = { Text("Pega aquí tu clave") },
+            supportingText = {
+                Text(
+                    if (vm.isApiKeySaved) {
+                        "Guardada cifrada en este dispositivo"
+                    } else {
+                        "Guárdala para habilitar la generación. No se incluye en el APK."
+                    }
+                )
+            },
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            enabled = !vm.isGenerating,
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = vm::saveApiKey,
+                enabled = !vm.isGenerating && vm.apiKey.isNotBlank(),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Guardar clave")
+            }
+            if (vm.apiKey.isNotBlank()) {
+                TextButton(
+                    onClick = vm::clearApiKey,
+                    enabled = !vm.isGenerating
+                ) {
+                    Text("Borrar")
+                }
+            }
+        }
+
         OutlinedTextField(
             value = vm.prompt,
             onValueChange = vm::updatePrompt,
@@ -508,7 +680,8 @@ private fun CreateScreen(vm: GeneratorViewModel) {
 
         Button(
             onClick = vm::generate,
-            enabled = !vm.isGenerating && !vm.isLoadingImage && vm.prompt.isNotBlank(),
+            enabled = !vm.isGenerating && !vm.isLoadingImage &&
+                vm.prompt.isNotBlank() && vm.apiKey.isNotBlank() && vm.isApiKeySaved,
             modifier = Modifier.fillMaxWidth()
         ) {
             if (vm.isGenerating) {
