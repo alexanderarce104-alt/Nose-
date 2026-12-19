@@ -1,10 +1,14 @@
 package com.ejemplo.app
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,20 +48,25 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
+import org.json.JSONArray
+import org.json.JSONObject
 
 private val availableSizes = listOf(512, 768, 1024)
 
@@ -79,7 +88,8 @@ data class HistoryItem(
     val id: Long,
     val prompt: String,
     val settings: GenerationSettings,
-    val createdAt: Long
+    val createdAt: Long,
+    val image: Bitmap? = null
 )
 
 class GeneratorViewModel : ViewModel() {
@@ -119,14 +129,112 @@ class GeneratorViewModel : ViewModel() {
             isGenerating = true
             message = null
             try {
-                delay(1200)
+                val bitmap = generateImage(prompt, settings)
                 val now = System.currentTimeMillis()
-                val item = HistoryItem(now, prompt, settings, now)
+                val item = HistoryItem(now, prompt, settings, now, bitmap)
                 result = item
                 history.add(0, item)
+            } catch (exception: Exception) {
+                message = exception.message ?: "No se pudo generar la imagen."
             } finally {
                 isGenerating = false
             }
+        }
+    }
+
+    private suspend fun generateImage(
+        promptText: String,
+        generationSettings: GenerationSettings
+    ): Bitmap = withContext(Dispatchers.IO) {
+        val apiKey = BuildConfig.GEMINI_API_KEY
+        if (apiKey.isBlank()) {
+            throw IllegalStateException(
+                "Falta GEMINI_API_KEY. Agrégala como BuildConfig antes de ejecutar la app."
+            )
+        }
+
+        val requestBody = JSONObject()
+            .put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(
+                            JSONObject().put(
+                                "text",
+                                "$promptText; estilo: ${generationSettings.style.label}"
+                            )
+                        )
+                    )
+                )
+            )
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("responseModalities", JSONArray().put("TEXT").put("IMAGE"))
+                    .put("imageConfig", JSONObject().put("aspectRatio", "1:1"))
+            )
+
+        val connection = (URL(GEMINI_IMAGES_ENDPOINT).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 30_000
+            readTimeout = 120_000
+            doOutput = true
+            setRequestProperty("x-goog-api-key", apiKey)
+            setRequestProperty("Content-Type", "application/json")
+            setRequestProperty("Accept", "application/json")
+        }
+
+        try {
+            connection.outputStream.use { output ->
+                output.write(requestBody.toString().toByteArray(Charsets.UTF_8))
+            }
+
+            val responseCode = connection.responseCode
+            val responseStream = if (responseCode in 200..299) {
+                connection.inputStream
+            } else {
+                connection.errorStream
+            }
+            val responseText = responseStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+
+            if (responseCode !in 200..299) {
+                val errorMessage = try {
+                    JSONObject(responseText)
+                        .optJSONObject("error")
+                        ?.optString("message")
+                        ?.takeIf { it.isNotBlank() }
+                } catch (_: Exception) {
+                    null
+                }
+                throw IllegalStateException(
+                    errorMessage ?: "Error $responseCode de la API de Google Gemini."
+                )
+            }
+
+            val parts = JSONObject(responseText)
+                .optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?: throw IllegalStateException("Gemini no devolvió contenido.")
+            var imageData: String? = null
+            for (index in 0 until parts.length()) {
+                val part = parts.optJSONObject(index) ?: continue
+                imageData = part.optJSONObject("inlineData")?.optString("data")
+                    ?: part.optJSONObject("inline_data")?.optString("data")
+                if (!imageData.isNullOrBlank()) {
+                    break
+                }
+            }
+            val encodedImage = imageData?.takeIf { it.isNotBlank() }
+                ?: throw IllegalStateException("Gemini no devolvió una imagen.")
+
+            val bytes = Base64.decode(encodedImage, Base64.DEFAULT)
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                ?: throw IllegalStateException("La imagen devuelta no se pudo decodificar.")
+        } finally {
+            connection.disconnect()
         }
     }
 
@@ -135,11 +243,13 @@ class GeneratorViewModel : ViewModel() {
     }
 
     fun savePlaceholder() {
-        message = "La generación es una vista de demostración; todavía no hay una imagen para guardar."
+        message = "Guardar la imagen todavía no está implementado."
     }
 
     companion object {
         const val MAX_PROMPT_LENGTH = 500
+        const val GEMINI_IMAGES_ENDPOINT =
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
     }
 }
 
@@ -305,21 +415,24 @@ private fun CreateScreen(vm: GeneratorViewModel) {
                     )
                 }
             } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.linearGradient(
-                                listOf(Color(0xFF3D2C8D), Color(0xFF1C6E8C))
-                            )
-                        ),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        "Vista previa de demostración\n(No es una imagen generada)",
-                        color = Color.White,
-                        textAlign = TextAlign.Center
+                val bitmap = vm.result?.image
+                if (bitmap != null) {
+                    Image(
+                        bitmap = bitmap.asImageBitmap(),
+                        contentDescription = vm.result?.prompt,
+                        modifier = Modifier.fillMaxSize()
                     )
+                } else {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "La generación no devolvió una imagen",
+                            color = Color.White,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             }
         }
