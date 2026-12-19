@@ -1,12 +1,17 @@
 package com.ejemplo.app
 
+import android.content.ContentResolver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
 import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +53,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
@@ -59,6 +65,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.net.HttpURLConnection
 import java.net.URL
@@ -99,6 +106,10 @@ class GeneratorViewModel : ViewModel() {
         private set
     var isGenerating by mutableStateOf(false)
         private set
+    var isLoadingImage by mutableStateOf(false)
+        private set
+    var inputImage by mutableStateOf<Bitmap?>(null)
+        private set
     var result by mutableStateOf<HistoryItem?>(null)
         private set
     var message by mutableStateOf<String?>(null)
@@ -122,14 +133,36 @@ class GeneratorViewModel : ViewModel() {
         settings = settings.copy(steps = value)
     }
 
+    fun loadImage(contentResolver: ContentResolver, uri: Uri) {
+        if (isLoadingImage || isGenerating) return
+
+        viewModelScope.launch {
+            isLoadingImage = true
+            message = null
+            try {
+                inputImage = decodeImage(contentResolver, uri)
+                result = null
+            } catch (exception: Exception) {
+                message = exception.message ?: "No se pudo abrir la foto."
+            } finally {
+                isLoadingImage = false
+            }
+        }
+    }
+
+    fun clearInputImage() {
+        inputImage = null
+        result = null
+    }
+
     fun generate() {
-        if (prompt.isBlank() || isGenerating) return
+        if (prompt.isBlank() || isGenerating || isLoadingImage) return
 
         viewModelScope.launch {
             isGenerating = true
             message = null
             try {
-                val bitmap = generateImage(prompt, settings)
+                val bitmap = generateImage(prompt, settings, inputImage)
                 val now = System.currentTimeMillis()
                 val item = HistoryItem(now, prompt, settings, now, bitmap)
                 result = item
@@ -144,7 +177,8 @@ class GeneratorViewModel : ViewModel() {
 
     private suspend fun generateImage(
         promptText: String,
-        generationSettings: GenerationSettings
+        generationSettings: GenerationSettings,
+        sourceImage: Bitmap?
     ): Bitmap = withContext(Dispatchers.IO) {
         val apiKey = BuildConfig.GEMINI_API_KEY
         if (apiKey.isBlank()) {
@@ -153,19 +187,39 @@ class GeneratorViewModel : ViewModel() {
             )
         }
 
+        val requestParts = JSONArray().put(
+            JSONObject().put(
+                "text",
+                if (sourceImage == null) {
+                    "$promptText; estilo: ${generationSettings.style.label}"
+                } else {
+                    "Edita la foto adjunta según esta instrucción: $promptText. " +
+                        "Estilo solicitado: ${generationSettings.style.label}."
+                }
+            )
+        )
+        if (sourceImage != null) {
+            val imageBytes = ByteArrayOutputStream().use { output ->
+                if (!sourceImage.compress(Bitmap.CompressFormat.JPEG, 85, output)) {
+                    throw IllegalStateException("No se pudo preparar la foto para enviarla.")
+                }
+                output.toByteArray()
+            }
+            requestParts.put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "image/jpeg")
+                        .put("data", Base64.encodeToString(imageBytes, Base64.NO_WRAP))
+                )
+            )
+        }
+
         val requestBody = JSONObject()
             .put(
                 "contents",
                 JSONArray().put(
-                    JSONObject().put(
-                        "parts",
-                        JSONArray().put(
-                            JSONObject().put(
-                                "text",
-                                "$promptText; estilo: ${generationSettings.style.label}"
-                            )
-                        )
-                    )
+                    JSONObject().put("parts", requestParts)
                 )
             )
             .put(
@@ -238,6 +292,33 @@ class GeneratorViewModel : ViewModel() {
         }
     }
 
+    private suspend fun decodeImage(
+        contentResolver: ContentResolver,
+        uri: Uri
+    ): Bitmap = withContext(Dispatchers.IO) {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        val boundsStream = contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("No se pudo leer el archivo seleccionado.")
+        boundsStream.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw IllegalStateException("El archivo seleccionado no es una imagen válida.")
+        }
+
+        var sampleSize = 1
+        while (
+            bounds.outWidth / sampleSize > MAX_INPUT_IMAGE_DIMENSION ||
+            bounds.outHeight / sampleSize > MAX_INPUT_IMAGE_DIMENSION
+        ) {
+            sampleSize *= 2
+        }
+
+        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val imageStream = contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("No se pudo volver a leer la foto.")
+        imageStream.use { BitmapFactory.decodeStream(it, null, options) }
+            ?: throw IllegalStateException("No se pudo decodificar la foto.")
+    }
+
     fun clearMessage() {
         message = null
     }
@@ -248,6 +329,7 @@ class GeneratorViewModel : ViewModel() {
 
     companion object {
         const val MAX_PROMPT_LENGTH = 500
+        const val MAX_INPUT_IMAGE_DIMENSION = 1536
         const val GEMINI_IMAGES_ENDPOINT =
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
     }
@@ -316,6 +398,13 @@ private fun GeneratorScreen(vm: GeneratorViewModel = viewModel()) {
 private fun CreateScreen(vm: GeneratorViewModel) {
     val context = LocalContext.current
     val selectedSizeIndex = availableSizes.indexOf(vm.settings.size).coerceAtLeast(0)
+    val photoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            vm.loadImage(context.contentResolver, uri)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -329,7 +418,7 @@ private fun CreateScreen(vm: GeneratorViewModel) {
             style = MaterialTheme.typography.headlineSmall
         )
         Text(
-            "Interfaz de demostración. La generación real requiere conectar un servicio de IA.",
+            "Genera imágenes desde texto o sube una foto y describe cómo quieres modificarla.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -337,13 +426,53 @@ private fun CreateScreen(vm: GeneratorViewModel) {
         OutlinedTextField(
             value = vm.prompt,
             onValueChange = vm::updatePrompt,
-            label = { Text("Describe una imagen") },
+            label = { Text("Describe la imagen o los cambios") },
             supportingText = {
                 Text("${vm.prompt.length}/${GeneratorViewModel.MAX_PROMPT_LENGTH}")
             },
             modifier = Modifier.fillMaxWidth(),
             minLines = 3
         )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    photoPicker.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                },
+                enabled = !vm.isLoadingImage && !vm.isGenerating,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(if (vm.inputImage == null) "Subir foto" else "Cambiar foto")
+            }
+            if (vm.inputImage != null) {
+                OutlinedButton(
+                    onClick = vm::clearInputImage,
+                    enabled = !vm.isGenerating,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Quitar foto")
+                }
+            }
+        }
+        Text(
+            "La foto seleccionada se enviará a Google Gemini para editarse.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (vm.isLoadingImage) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CircularProgressIndicator(modifier = Modifier.height(20.dp), strokeWidth = 2.dp)
+                Text("Cargando foto…")
+            }
+        }
 
         Text("Estilo", style = MaterialTheme.typography.titleSmall)
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -379,7 +508,7 @@ private fun CreateScreen(vm: GeneratorViewModel) {
 
         Button(
             onClick = vm::generate,
-            enabled = !vm.isGenerating && vm.prompt.isNotBlank(),
+            enabled = !vm.isGenerating && !vm.isLoadingImage && vm.prompt.isNotBlank(),
             modifier = Modifier.fillMaxWidth()
         ) {
             if (vm.isGenerating) {
@@ -387,9 +516,9 @@ private fun CreateScreen(vm: GeneratorViewModel) {
                     modifier = Modifier.height(20.dp),
                     strokeWidth = 2.dp
                 )
-                Text("  Preparando vista previa…")
+                Text("  Generando imagen…")
             } else {
-                Text("Generar")
+                Text(if (vm.inputImage == null) "Generar imagen" else "Editar foto")
             }
         }
 
@@ -401,7 +530,8 @@ private fun CreateScreen(vm: GeneratorViewModel) {
                 containerColor = MaterialTheme.colorScheme.surfaceVariant
             )
         ) {
-            if (vm.result == null) {
+            val previewImage = vm.result?.image ?: vm.inputImage
+            if (previewImage == null) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -415,25 +545,12 @@ private fun CreateScreen(vm: GeneratorViewModel) {
                     )
                 }
             } else {
-                val bitmap = vm.result?.image
-                if (bitmap != null) {
-                    Image(
-                        bitmap = bitmap.asImageBitmap(),
-                        contentDescription = vm.result?.prompt,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            "La generación no devolvió una imagen",
-                            color = Color.White,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                }
+                Image(
+                    bitmap = previewImage.asImageBitmap(),
+                    contentDescription = vm.result?.prompt ?: "Foto seleccionada para editar",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
             }
         }
 

@@ -10,6 +10,8 @@ gradle assembleDebug
 
 El APK de depuración se crea en `app/build/outputs/apk/debug/app-debug.apk`. El workflow de GitHub Actions compila ese APK y lo publica como artefacto `nose-debug-apk`.
 
+En la pantalla **Crear**, puedes generar desde texto o elegir **Subir foto**, escribir los cambios deseados y pulsar **Editar foto**. La imagen se reduce a un máximo de 1536 px por lado y se envía a Gemini; no se necesita permiso general para acceder a la galería. La generación de video no está incluida.
+
 ## Configuración de Gemini para generar imágenes
 
 Obtén una clave de Gemini API en Google AI Studio y guárdala localmente en `local.properties`:
