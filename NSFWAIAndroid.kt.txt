@@ -1,0 +1,416 @@
+package com.ejemplo.app
+
+import android.os.Bundle
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
+
+private val availableSizes = listOf(512, 768, 1024)
+
+enum class ArtStyle(val label: String) {
+    Illustration("Ilustración"),
+    DigitalRealism("Realismo digital"),
+    Fantasy("Fantasía"),
+    ScienceFiction("Ciencia ficción"),
+    Portrait("Retrato")
+}
+
+data class GenerationSettings(
+    val style: ArtStyle = ArtStyle.Illustration,
+    val size: Int = 512,
+    val steps: Int = 30
+)
+
+data class HistoryItem(
+    val id: Long,
+    val prompt: String,
+    val settings: GenerationSettings,
+    val createdAt: Long
+)
+
+class GeneratorViewModel : ViewModel() {
+    var prompt by mutableStateOf("")
+        private set
+    var settings by mutableStateOf(GenerationSettings())
+        private set
+    var isGenerating by mutableStateOf(false)
+        private set
+    var result by mutableStateOf<HistoryItem?>(null)
+        private set
+    var message by mutableStateOf<String?>(null)
+        private set
+
+    val history = mutableStateListOf<HistoryItem>()
+
+    fun updatePrompt(value: String) {
+        prompt = value.take(MAX_PROMPT_LENGTH)
+    }
+
+    fun updateStyle(value: ArtStyle) {
+        settings = settings.copy(style = value)
+    }
+
+    fun updateSize(value: Int) {
+        settings = settings.copy(size = value)
+    }
+
+    fun updateSteps(value: Int) {
+        settings = settings.copy(steps = value)
+    }
+
+    fun generate() {
+        if (prompt.isBlank() || isGenerating) return
+
+        viewModelScope.launch {
+            isGenerating = true
+            message = null
+            try {
+                delay(1200)
+                val now = System.currentTimeMillis()
+                val item = HistoryItem(now, prompt, settings, now)
+                result = item
+                history.add(0, item)
+            } finally {
+                isGenerating = false
+            }
+        }
+    }
+
+    fun clearMessage() {
+        message = null
+    }
+
+    fun savePlaceholder() {
+        message = "La generación es una vista de demostración; todavía no hay una imagen para guardar."
+    }
+
+    companion object {
+        const val MAX_PROMPT_LENGTH = 500
+    }
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            AppTheme {
+                GeneratorScreen()
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            primary = Color(0xFF9FA8FF),
+            onPrimary = Color(0xFF1B1F4B),
+            secondary = Color(0xFF6ED3C4),
+            background = Color(0xFF0E0F13),
+            surface = Color(0xFF161821),
+            surfaceVariant = Color(0xFF232634),
+            onBackground = Color(0xFFE6E8EF),
+            onSurface = Color(0xFFE6E8EF),
+            onSurfaceVariant = Color(0xFFA7ACBD)
+        ),
+        content = content
+    )
+}
+
+@Composable
+private fun GeneratorScreen(vm: GeneratorViewModel = viewModel()) {
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        TabRow(selectedTabIndex = selectedTab) {
+            Tab(
+                selected = selectedTab == 0,
+                onClick = { selectedTab = 0 },
+                text = { Text("Crear") }
+            )
+            Tab(
+                selected = selectedTab == 1,
+                onClick = { selectedTab = 1 },
+                text = { Text("Historial") }
+            )
+        }
+
+        if (selectedTab == 0) {
+            CreateScreen(vm)
+        } else {
+            HistoryScreen(vm.history)
+        }
+    }
+}
+
+@Composable
+private fun CreateScreen(vm: GeneratorViewModel) {
+    val context = LocalContext.current
+    val selectedSizeIndex = availableSizes.indexOf(vm.settings.size).coerceAtLeast(0)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Text(
+            "Generador de imágenes",
+            style = MaterialTheme.typography.headlineSmall
+        )
+        Text(
+            "Interfaz de demostración. La generación real requiere conectar un servicio de IA.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        OutlinedTextField(
+            value = vm.prompt,
+            onValueChange = vm::updatePrompt,
+            label = { Text("Describe una imagen") },
+            supportingText = {
+                Text("${vm.prompt.length}/${GeneratorViewModel.MAX_PROMPT_LENGTH}")
+            },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 3
+        )
+
+        Text("Estilo", style = MaterialTheme.typography.titleSmall)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(ArtStyle.entries) { style ->
+                FilterChip(
+                    selected = vm.settings.style == style,
+                    onClick = { vm.updateStyle(style) },
+                    label = { Text(style.label) }
+                )
+            }
+        }
+
+        Text(
+            "Tamaño: ${vm.settings.size} × ${vm.settings.size} px",
+            style = MaterialTheme.typography.titleSmall
+        )
+        Slider(
+            value = selectedSizeIndex.toFloat(),
+            onValueChange = { value ->
+                val index = value.roundToInt().coerceIn(availableSizes.indices)
+                vm.updateSize(availableSizes[index])
+            },
+            valueRange = 0f..availableSizes.lastIndex.toFloat(),
+            steps = availableSizes.size - 2
+        )
+
+        Text("Pasos: ${vm.settings.steps}", style = MaterialTheme.typography.titleSmall)
+        Slider(
+            value = vm.settings.steps.toFloat(),
+            onValueChange = { vm.updateSteps(it.roundToInt()) },
+            valueRange = 10f..50f
+        )
+
+        Button(
+            onClick = vm::generate,
+            enabled = !vm.isGenerating && vm.prompt.isNotBlank(),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            if (vm.isGenerating) {
+                CircularProgressIndicator(
+                    modifier = Modifier.height(20.dp),
+                    strokeWidth = 2.dp
+                )
+                Text("  Preparando vista previa…")
+            } else {
+                Text("Generar")
+            }
+        }
+
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant
+            )
+        ) {
+            if (vm.result == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "Aquí aparecerá la vista previa",
+                        textAlign = TextAlign.Center,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Color(0xFF3D2C8D), Color(0xFF1C6E8C))
+                            )
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "Vista previa de demostración\n(No es una imagen generada)",
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    vm.savePlaceholder()
+                    Toast.makeText(context, vm.message, Toast.LENGTH_SHORT).show()
+                },
+                enabled = vm.result != null,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Guardar")
+            }
+            OutlinedButton(
+                onClick = {
+                    val text = vm.result?.prompt ?: return@OutlinedButton
+                    val sendIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(android.content.Intent.EXTRA_TEXT, text)
+                    }
+                    context.startActivity(
+                        android.content.Intent.createChooser(sendIntent, "Compartir descripción")
+                    )
+                },
+                enabled = vm.result != null,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Compartir texto")
+            }
+        }
+
+        vm.message?.let { message ->
+            Text(message, color = MaterialTheme.colorScheme.primary)
+        }
+    }
+}
+
+@Composable
+private fun HistoryScreen(items: List<HistoryItem>) {
+    if (items.isEmpty()) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                "Todavía no hay generaciones",
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        return
+    }
+
+    val dateFormat = remember {
+        SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault())
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        items(items, key = { it.id }) { item ->
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant
+                )
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(item.prompt, style = MaterialTheme.typography.bodyLarge)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "${item.settings.style.label} · ${item.settings.size} px · " +
+                            "${item.settings.steps} pasos",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        dateFormat.format(Date(item.createdAt)),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
